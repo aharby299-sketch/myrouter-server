@@ -49,8 +49,12 @@ const DATABASE_URL = readDatabaseUrl();
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DB_PATH = process.env.DB_PATH || path.join(DATA_DIR, 'myrouter.db');
 const BYTES_PER_GB = 1024 ** 3;
+/** كود الدخول السريع (QR) صالح دقيقتين وبستخدم مرة واحدة. */
+const INVITE_TTL_MS = 2 * 60 * 1000;
+/** مهلة التراجع عن حذف الروم. */
+const DELETE_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_BODY = 64 * 1024;
-const VERSION = '1.5.0';
+const VERSION = '1.6.0';
 
 // معلومات آخر نسخة من التطبيق (بتتظبط من متغيرات البيئة على الاستضافة)
 const APP_VERSION_CODE = Number(process.env.APP_VERSION_CODE || 0);
@@ -104,6 +108,14 @@ CREATE TABLE IF NOT EXISTS usage_events (
 CREATE INDEX IF NOT EXISTS idx_members_room ON members(room_code);
 CREATE INDEX IF NOT EXISTS idx_members_account ON members(account_id);
 CREATE INDEX IF NOT EXISTS idx_tokens_hash ON tokens(token_hash);
+CREATE TABLE IF NOT EXISTS room_invites (
+  code       TEXT PRIMARY KEY,
+  room_code  TEXT NOT NULL,
+  created_by INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  used_at    INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_invites_room ON room_invites(room_code);
 `;
 
 const PG_SCHEMA = `
@@ -150,6 +162,14 @@ CREATE TABLE IF NOT EXISTS usage_events (
 CREATE INDEX IF NOT EXISTS idx_members_room ON members(room_code);
 CREATE INDEX IF NOT EXISTS idx_members_account ON members(account_id);
 CREATE INDEX IF NOT EXISTS idx_tokens_hash ON tokens(token_hash);
+CREATE TABLE IF NOT EXISTS room_invites (
+  code       TEXT PRIMARY KEY,
+  room_code  TEXT NOT NULL REFERENCES rooms(code) ON DELETE CASCADE,
+  created_by BIGINT NOT NULL,
+  expires_at BIGINT NOT NULL,
+  used_at    BIGINT
+);
+CREATE INDEX IF NOT EXISTS idx_invites_room ON room_invites(room_code);
 `;
 
 // ---------------------------------------------------------------- storage
@@ -292,12 +312,14 @@ function describeDbError(err) {
  * 4 محاولات سريعة، وبعدها بيفضل يحاول كل 30 ثانية والسيرفر شغال
  * (عشان Neon بيصحى من النوم، وأول محاولة بتفشل).
  */
-/** أعمدة بيانات الروم اللي المستخدم بيختارها بنفسه (باسورد الروم). */
+/** أعمدة الروم اللي اتضافت بعد أول نسخة من الجداول. */
 async function ensureRoomCredentialColumns(db) {
   if (!db) return;
   for (const sql of [
     'ALTER TABLE rooms ADD COLUMN pass_hash TEXT',
-    'ALTER TABLE rooms ADD COLUMN pass_salt TEXT'
+    'ALTER TABLE rooms ADD COLUMN pass_salt TEXT',
+    // مهلة التراجع عن حذف الروم: deleted_at = وقت الحذف، والروم بتتشال نهائيًا بعد 7 أيام
+    'ALTER TABLE rooms ADD COLUMN deleted_at BIGINT'
   ]) {
     try {
       await db.run(sql, []);
@@ -364,6 +386,14 @@ function newRoomCode() {
   return code;
 }
 
+/** كود الدخول السريع (QR): 8 حروف، بيتستخدم مرة واحدة، وصلاحيته دقيقتين. */
+function newInviteCode() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 8; i++) code += alphabet[crypto.randomInt(alphabet.length)];
+  return code;
+}
+
 const gbToBytes = (gb) => Math.round(Number(gb) * BYTES_PER_GB);
 
 function stateOf(used, quota) {
@@ -407,12 +437,15 @@ async function serializeRoom(room) {
   if (!room) return null;
   const rows = await memberRows(room.code);
   const owner = await store.get('SELECT username FROM accounts WHERE id = ?', [room.owner_id]);
+  const deletedAt = room.deleted_at ? Number(room.deleted_at) : null;
   return {
     code: room.code,
     name: room.name,
     hasPassword: !!room.pass_hash,
     owner: owner ? owner.username : null,
     createdAt: Number(room.created_at),
+    deletedAt,
+    purgeAfter: deletedAt ? deletedAt + DELETE_GRACE_MS : null,
     members: rows.map((r) => publicMember(r, room.owner_id))
   };
 }
@@ -420,9 +453,40 @@ async function serializeRoom(room) {
 const roomOfAccount = (accountId) =>
   store.get(
     `SELECT r.* FROM rooms r JOIN members m ON m.room_code = r.code
-      WHERE m.account_id = ? ORDER BY m.joined_at DESC LIMIT 1`,
+      WHERE m.account_id = ? AND r.deleted_at IS NULL
+      ORDER BY m.joined_at DESC LIMIT 1`,
     [accountId]
   );
+
+/** الروم اللي صاحبها حذفها ولسه في مهلة التراجع. */
+const deletedRoomOfOwner = (accountId) =>
+  store.get(
+    `SELECT * FROM rooms
+      WHERE owner_id = ? AND deleted_at IS NOT NULL AND deleted_at > ?
+      ORDER BY deleted_at DESC LIMIT 1`,
+    [accountId, now() - DELETE_GRACE_MS]
+  );
+
+/**
+ * بيمسح الرومات اللي خلصت مهلة التراجع (7 أيام) مع استهلاكها ودعواتها.
+ * بيتنادى مع كل طلب على الروم، فمفيش حاجة محتاجة cron.
+ */
+async function purgeExpiredRooms() {
+  if (!store) return;
+  try {
+    const rows = await store.all(
+      'SELECT code FROM rooms WHERE deleted_at IS NOT NULL AND deleted_at < ?',
+      [now() - DELETE_GRACE_MS]
+    );
+    for (const row of rows) {
+      await store.run('DELETE FROM usage_events WHERE room_code = ?', [row.code]);
+      await store.run('DELETE FROM room_invites WHERE room_code = ?', [row.code]);
+      await store.run('DELETE FROM rooms WHERE code = ?', [row.code]);
+    }
+  } catch (err) {
+    // التنضيف مش حرج — لو فشل مرة بيتنفذ في الطلب اللي بعده
+  }
+}
 
 function requireString(value, field, min, max) {
   if (typeof value !== 'string') throw new ApiError(400, 'invalid_field', `الحقل ${field} مطلوب`);
@@ -619,6 +683,7 @@ route('GET', '/api/v1/me', async (ctx) => {
 
 route('POST', '/api/v1/rooms', async (ctx) => {
   const auth = await authFrom(ctx.req);
+  await purgeExpiredRooms();
   const body = await readJson(ctx.req);
   const name = requireString(body.name, 'name', 3, 40);
   const quotaGb = requireNumber(body.quotaGb ?? 20, 'quotaGb', 1, 10000);
@@ -657,12 +722,32 @@ route('POST', '/api/v1/rooms', async (ctx) => {
 
 route('POST', '/api/v1/rooms/join', async (ctx) => {
   const auth = await authFrom(ctx.req);
+  await purgeExpiredRooms();
   const body = await readJson(ctx.req);
   const device = typeof body.device === 'string' ? body.device.slice(0, 60) : '';
   const quotaGb = requireNumber(body.quotaGb ?? 20, 'quotaGb', 1, 10000);
 
   let room = null;
-  if (typeof body.name === 'string' && body.name.trim()) {
+  let invite = null;
+  if (typeof body.invite === 'string' && body.invite.trim()) {
+    // الطريقة التالتة: كود دخول سريع من QR (مرة واحدة، دقيقتين)
+    invite = await store.get('SELECT * FROM room_invites WHERE code = ?', [
+      body.invite.trim().toUpperCase()
+    ]);
+    if (!invite) {
+      throw new ApiError(404, 'invite_not_found', 'الكود ده مش موجود — اطلب من صاحب الروم كود جديد');
+    }
+    if (invite.used_at) {
+      throw new ApiError(410, 'invite_used', 'الكود ده اتستخدم قبل كده — اطلب كود جديد');
+    }
+    if (Number(invite.expires_at) < now()) {
+      throw new ApiError(410, 'invite_expired', 'الكود ده انتهت صلاحيته — اطلب كود جديد');
+    }
+    room = await roomByCode(invite.room_code);
+    if (!room || room.deleted_at) {
+      throw new ApiError(404, 'room_not_found', 'الروم دي مش موجودة');
+    }
+  } else if (typeof body.name === 'string' && body.name.trim()) {
     // الطريقة الجديدة: اسم الروم + الباسورد اللي المتحكم اختارهم
     const roomName = requireString(body.name, 'name', 3, 40);
     const password = typeof body.password === 'string' ? body.password : '';
@@ -694,11 +779,15 @@ route('POST', '/api/v1/rooms/join', async (ctx) => {
       [room.code, auth.accountId, device, gbToBytes(quotaGb), now()]
     );
   }
+  if (invite) {
+    await store.run('UPDATE room_invites SET used_at = ? WHERE code = ?', [now(), invite.code]);
+  }
   return serializeRoom(await roomByCode(room.code));
 });
 
 route('GET', '/api/v1/rooms/current', async (ctx) => {
   const auth = await authFrom(ctx.req);
+  await purgeExpiredRooms();
   const room = await roomOfAccount(auth.accountId);
   if (!room) throw new ApiError(404, 'no_room', 'انت مش في روم');
   return serializeRoom(room);
@@ -799,6 +888,94 @@ route('POST', '/api/v1/rooms/leave', async (ctx) => {
   const auth = await authFrom(ctx.req);
   await store.run('DELETE FROM members WHERE account_id = ?', [auth.accountId]);
   return { ok: true };
+});
+
+/**
+ * كود دخول سريع للمتحكم: التطبيق بيعرضه كـ QR، والعضو الجديد بيمسحه بالكاميرا.
+ * الكود بيستخدم مرة واحدة وصلاحيته دقيقتين، ومش بيبقى فيه اسم الروم ولا باسورده.
+ */
+route('POST', '/api/v1/rooms/invites', async (ctx) => {
+  const auth = await authFrom(ctx.req);
+  await purgeExpiredRooms();
+  const room = await roomOfAccount(auth.accountId);
+  if (!room) throw new ApiError(404, 'no_room', 'انت مش في روم');
+  if (Number(room.owner_id) !== Number(auth.accountId)) {
+    throw new ApiError(403, 'not_owner', 'كود الدخول السريع لصاحب الروم بس');
+  }
+  // كود واحد شغال في المرة: أي كود قديم لسه مستخدمش بيتشال
+  await store.run('DELETE FROM room_invites WHERE room_code = ? AND used_at IS NULL', [room.code]);
+
+  let code = newInviteCode();
+  let guard = 0;
+  while ((await store.get('SELECT code FROM room_invites WHERE code = ?', [code])) && guard < 20) {
+    code = newInviteCode();
+    guard++;
+  }
+  const expiresAt = now() + INVITE_TTL_MS;
+  await store.run(
+    'INSERT INTO room_invites (code, room_code, created_by, expires_at, used_at) VALUES (?, ?, ?, ?, NULL)',
+    [code, room.code, auth.accountId, expiresAt]
+  );
+  return {
+    code,
+    expiresAt,
+    ttlSeconds: Math.round(INVITE_TTL_MS / 1000),
+    roomName: room.name
+  };
+});
+
+/**
+ * حذف الروم: بتتشال من كل الأجهزة فورًا، وبتفضل في مهلة 7 أيام صاحبها يقدر يرجّعها.
+ * بعد المهلة بتتمسح نهائيًا مع الأعضاء والاستهلاك.
+ */
+route('DELETE', '/api/v1/rooms', async (ctx) => {
+  const auth = await authFrom(ctx.req);
+  const room = await roomOfAccount(auth.accountId);
+  if (!room) throw new ApiError(404, 'no_room', 'انت مش في روم');
+  if (Number(room.owner_id) !== Number(auth.accountId)) {
+    throw new ApiError(403, 'not_owner', 'حذف الروم لصاحبها بس');
+  }
+  const deletedAt = now();
+  await store.run('UPDATE rooms SET deleted_at = ? WHERE code = ?', [deletedAt, room.code]);
+  await store.run('DELETE FROM room_invites WHERE room_code = ?', [room.code]);
+  return {
+    ok: true,
+    name: room.name,
+    deletedAt,
+    purgeAfter: deletedAt + DELETE_GRACE_MS,
+    graceDays: 7
+  };
+});
+
+/** التراجع عن الحذف خلال 7 أيام. */
+route('POST', '/api/v1/rooms/restore', async (ctx) => {
+  const auth = await authFrom(ctx.req);
+  await purgeExpiredRooms();
+  const room = await deletedRoomOfOwner(auth.accountId);
+  if (!room) {
+    throw new ApiError(404, 'nothing_to_restore', 'مفيش روم في مهلة الحذف — المهلة 7 أيام وخلصت');
+  }
+  await store.run('UPDATE rooms SET deleted_at = NULL WHERE code = ?', [room.code]);
+  return serializeRoom(await roomByCode(room.code));
+});
+
+/** حالة الحذف: هل في روم لصاحبها في مهلة التراجع، وفاضل كام يوم. */
+route('GET', '/api/v1/rooms/deleted', async (ctx) => {
+  const auth = await authFrom(ctx.req);
+  await purgeExpiredRooms();
+  const room = await deletedRoomOfOwner(auth.accountId);
+  if (!room) return { deleted: null };
+  const deletedAt = Number(room.deleted_at);
+  const purgeAfter = deletedAt + DELETE_GRACE_MS;
+  return {
+    deleted: {
+      code: room.code,
+      name: room.name,
+      deletedAt,
+      purgeAfter,
+      daysLeft: Math.max(0, Math.ceil((purgeAfter - now()) / 86400000))
+    }
+  };
 });
 
 // ---------------------------------------------------------------- server
