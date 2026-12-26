@@ -17,12 +17,46 @@ const path = require('node:path');
 
 const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.HOST || '0.0.0.0';
-const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
+/** بيطبع سطر واحد ويخرج — بدل stack trace طويل. */
+function fail(message) {
+  console.error('[myrouter] x ' + message);
+  process.exit(1);
+}
+
+/**
+ * بيقرا DATABASE_URL بأمان:
+ * - فاضي أو مسافات = مفيش Postgres (SQLite محلي)
+ * - علامات تنصيص حواليه بتتشال (خطأ لصق شائع)
+ * - أي قيمة مش رابط Postgres = خطأ إعداد واضح
+ */
+function readDatabaseUrl() {
+  let raw = (process.env.DATABASE_URL || '').trim();
+  if (!raw) return '';
+  if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))) {
+    raw = raw.slice(1, -1).trim();
+  }
+  if (!raw) return '';
+  if (!/^postgres(ql)?:\/\//i.test(raw)) {
+    fail('DATABASE_URL مش شكله رابط Postgres. لازم يبدأ بـ postgresql:// — انسخ الرابط كامل من Neon والصقه من غير علامات تنصيص.');
+  }
+  if (!/@/.test(raw)) {
+    fail('DATABASE_URL ناقص — مفيش يوزر/باسورد فيه. انسخ Connection string كامل من Neon.');
+  }
+  return raw;
+}
+
+const DATABASE_URL = readDatabaseUrl();
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DB_PATH = process.env.DB_PATH || path.join(DATA_DIR, 'myrouter.db');
 const BYTES_PER_GB = 1024 ** 3;
 const MAX_BODY = 64 * 1024;
-const VERSION = '1.3.0';
+const VERSION = '1.4.2';
+
+// معلومات آخر نسخة من التطبيق (بتتظبط من متغيرات البيئة على الاستضافة)
+const APP_VERSION_CODE = Number(process.env.APP_VERSION_CODE || 0);
+const APP_VERSION_NAME = (process.env.APP_VERSION_NAME || '').trim();
+const APK_URL = (process.env.APK_URL || '').trim();
+const APP_NOTE = (process.env.APP_NOTE || '').trim();
 
 // ---------------------------------------------------------------- schema
 
@@ -127,7 +161,19 @@ function toPgPlaceholders(sql) {
 }
 
 async function openSqlite() {
-  const { DatabaseSync } = require('node:sqlite');
+  // مهم: node:sqlite بيتحمّل هنا بس — مش على مستوى الملف —
+  // عشان لو الاستضافة عندها Node من غير الموديول ده، Postgres يشتغل عادي.
+  let DatabaseSync;
+  try {
+    ({ DatabaseSync } = require('node:sqlite'));
+  } catch (err) {
+    const error = new Error(
+      'نسخة Node اللي شغالة (' + process.version + ') مفيهاش node:sqlite، و DATABASE_URL مش متظبط. ' +
+      'الحل: ظبّط DATABASE_URL على Neon (الطريق الموصى بيه)، أو شغّل على Node 22.12+.'
+    );
+    error.code = 'SQLITE_UNAVAILABLE';
+    throw error;
+  }
   fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
   const db = new DatabaseSync(DB_PATH);
   db.exec('PRAGMA journal_mode = WAL');
@@ -157,9 +203,11 @@ async function openPostgres() {
   try {
     pg = require('pg');
   } catch (err) {
-    throw new Error(
-      'DATABASE_URL متظبط بس مكتبة pg مش منزلة. شغّل: npm install'
+    const error = new Error(
+      'مكتبة pg مش منزلة (DATABASE_URL متظبط). اتأكد إن package.json مرفوع في جذر الريبو وإن npm install اشتغل في البيلد.'
     );
+    error.code = 'PG_MISSING';
+    throw error;
   }
   const { Pool, types } = pg;
   // BIGINT بييجي من pg كنص، وبنحتاجه رقم
@@ -200,6 +248,81 @@ async function openStore() {
 }
 
 let store = null;
+let dbError = null;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function dbHost() {
+  try {
+    return new URL(DATABASE_URL).host;
+  } catch (err) {
+    return '?';
+  }
+}
+
+/** رسالة واحدة مفهومة بدل stack trace، ومن غير أي باسورد. */
+function describeDbError(err) {
+  const code = String((err && (err.code || err.errno)) || 'unknown');
+  const host = dbHost();
+  if (code === 'SQLITE_UNAVAILABLE' || code === 'PG_MISSING') {
+    return { code, host, fatal: true, message: err.message };
+  }
+  const hints = {
+    ENOTFOUND: 'اسم السيرفر مش موجود (DNS) — اتأكد إن الرابط منسوخ كامل',
+    EAI_AGAIN: 'مشكلة DNS مؤقتة',
+    ENETUNREACH: 'الشبكة مش بتوصل للعنوان — لو Neon استخدم رابط الـPooled (فيه -pooler) لأنه IPv4',
+    EHOSTUNREACH: 'السيرفر مش متاح — لو Neon استخدم رابط الـPooled (فيه -pooler)',
+    ETIMEDOUT: 'الاتصال أخد وقت زيادة — جرّب رابط الـPooled',
+    ECONNREFUSED: 'المنفذ مقفول — اتأكد إن قاعدة البيانات شغالة',
+    '28P01': 'الباسورد في الرابط غلط — انسخ Connection string من جديد',
+    '3D000': 'اسم قاعدة البيانات في الرابط غلط',
+    '28000': 'صلاحيات المستخدم مش كافية',
+    '42P01': 'الجداول مش موجودة — السيرفر بيكريتها لوحده، جرّب يعيد التشغيل'
+  };
+  const hint = hints[code] ? ' — ' + hints[code] : '';
+  return {
+    code,
+    host,
+    message: 'تعذر الاتصال بقاعدة البيانات (host=' + host + ', code=' + code + ')' + hint
+  };
+}
+
+/**
+ * بيتصل بقاعدة البيانات بعد ما البورت يفتح.
+ * 4 محاولات سريعة، وبعدها بيفضل يحاول كل 30 ثانية والسيرفر شغال
+ * (عشان Neon بيصحى من النوم، وأول محاولة بتفشل).
+ */
+async function initStoreWithRetry() {
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    try {
+      store = await openStore();
+      dbError = null;
+      console.log('[myrouter] OK db ready: ' + store.kind + ' (' + store.target + ')');
+      return;
+    } catch (err) {
+      dbError = describeDbError(err);
+      console.error('[myrouter] x db: ' + dbError.message);
+      if (dbError.fatal) {
+        console.error('[myrouter] ! مشكلة إعداد — مش هنعيد المحاولة. السيرفر شغال و /api/v1/status هيوضح السبب.');
+        return;
+      }
+      console.error('[myrouter] x db attempt ' + attempt + '/4');
+      if (attempt < 4) await sleep(4000);
+    }
+  }
+  console.error('[myrouter] ! السيرفر شغال بس قاعدة البيانات مش متاحة. ' +
+    '/api/v1/status هيرجّع 503، وهنحاول تاني كل 30 ثانية.');
+  setInterval(async () => {
+    if (store) return;
+    try {
+      store = await openStore();
+      dbError = null;
+      console.log('[myrouter] OK db ready بعد المحاولة: ' + store.kind + ' (' + store.target + ')');
+    } catch (err) {
+      dbError = describeDbError(err);
+    }
+  }, 30_000);
+}
 
 // ---------------------------------------------------------------- helpers
 
@@ -365,6 +488,9 @@ function send(res, status, payload) {
 
 const routes = [];
 
+/** مسارات شغالة حتى لو قاعدة البيانات لسه مش جاهزة. */
+const PUBLIC_WITHOUT_DB = new Set(['/', '/api/v1/status', '/api/v1/app/latest']);
+
 function route(method, pattern, handler) {
   routes.push({ method, parts: pattern.split('/').filter(Boolean), handler });
 }
@@ -390,26 +516,41 @@ route('GET', '/', async () => ({
   service: 'myrouter',
   version: VERSION,
   message: 'My Router server شغال. الفحص على /api/v1/status',
-  db: store ? store.kind : 'unknown'
+  db: store ? store.kind : (DATABASE_URL ? 'postgres' : 'sqlite'),
+  dbReady: Boolean(store)
 }));
 
 route('GET', '/api/v1/status', async () => {
-  let dbOk = true;
-  try {
-    await store.get('SELECT 1 AS one');
-  } catch (err) {
-    dbOk = false;
+  let dbOk = false;
+  const dbKind = store ? store.kind : (DATABASE_URL ? 'postgres' : 'sqlite');
+  if (store) {
+    try {
+      await store.get('SELECT 1 AS one');
+      dbOk = true;
+    } catch (err) {
+      dbError = describeDbError(err);
+    }
   }
   const body = {
     ok: dbOk,
     service: 'myrouter',
     version: VERSION,
-    db: store ? store.kind : 'unknown',
+    db: dbKind,
+    dbError: dbOk ? null : (dbError ? dbError.message : 'لسه بيتصل بقاعدة البيانات'),
     time: new Date().toISOString()
   };
   if (!dbOk) return { status: 503, body };
   return body;
 });
+
+// آخر نسخة من التطبيق — التطبيق بيسأل عليه ويقارن برقم البناء بتاعه
+route('GET', '/api/v1/app/latest', async () => ({
+  versionCode: APP_VERSION_CODE,
+  versionName: APP_VERSION_NAME || null,
+  apkUrl: APK_URL || null,
+  note: APP_NOTE || null,
+  serverVersion: VERSION
+}));
 
 route('POST', '/api/v1/accounts', async (ctx) => {
   const body = await readJson(ctx.req);
@@ -606,6 +747,10 @@ const server = http.createServer(async (req, res) => {
   try {
     const found = matchRoute(req.method, url.pathname);
     if (!found) throw new ApiError(404, 'not_found', 'المسار ده مش موجود');
+    if (!store && !PUBLIC_WITHOUT_DB.has(url.pathname)) {
+      throw new ApiError(503, 'db_unavailable',
+        dbError ? dbError.message : 'قاعدة البيانات لسه بتتظبط، جرّب بعد شوية');
+    }
     const result = await found.handler({ req, params: found.params, url });
     if (result && typeof result === 'object' && 'status' in result && 'body' in result) {
       send(res, result.status, result.body);
@@ -624,19 +769,37 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-async function start() {
-  store = await openStore();
+function start() {
+  const mode = DATABASE_URL ? 'postgres' : 'sqlite';
+  server.on('error', (err) => {
+    fail('مش قادرين نفتح البورت ' + PORT + ' (' + (err.code || err.message) + ')');
+  });
+  // البورت الأول، وبعدها قاعدة البيانات — عشان أي مشكلة في الداتا تبان في اللوج مش كأنها مشكلة بورت
   server.listen(PORT, HOST, () => {
-    console.log(`[myrouter] v${VERSION} listening on http://${HOST}:${PORT}`);
-    console.log(`[myrouter] db: ${store.kind} (${store.target})`);
+    console.log('[myrouter] v' + VERSION + ' up on port ' + PORT +
+      ' (node ' + process.version + ', host ' + HOST + ', db mode ' + mode + ')');
+    if (!DATABASE_URL) {
+      console.log('[myrouter] ! DATABASE_URL مش متظبط — البيانات في ملف محلي وهتتمسح مع أي نشر جديد على استضافة بدون قرص.');
+    }
+    initStoreWithRetry();
   });
 }
 
+process.on('unhandledRejection', (err) => {
+  console.error('[myrouter] ! unhandled: ' + ((err && err.message) || err));
+});
+
+process.on('SIGTERM', async () => {
+  try {
+    if (store) await store.close();
+  } catch (err) {
+    // متهملش
+  }
+  process.exit(0);
+});
+
 if (require.main === module) {
-  start().catch((err) => {
-    console.error('[myrouter] فشل التشغيل:', err.message);
-    process.exit(1);
-  });
+  start();
 }
 
 module.exports = { server, start, openStore, get store() { return store; } };

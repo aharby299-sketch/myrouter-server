@@ -1,5 +1,4 @@
-# ملف نشر Render (Blueprint) — بيخلي النشر 3 دقايق من غير أي إعداد يدوي.
-# الملف ده لازم يكون في جذر الريبو، ومعاه app.js و package.json.
+# ملف نشر Render (Blueprint) — لازم يكون في جذر الريبو مع app.js و package.json.
 services:
   - type: web
     name: myrouter-server
@@ -8,10 +7,12 @@ services:
     region: frankfurt
     buildCommand: npm install --omit=dev
     startCommand: node app.js
-    healthCheckPath: /api/v1/status
+    # الفحص على / مش /api/v1/status، عشان الخدمة تقوم حتى لو قاعدة البيانات لسه بتصحى،
+    # وتقدر تفتح /api/v1/status وتشوف سبب المشكلة بنفسك.
+    healthCheckPath: /
     autoDeploy: true
     envVars:
       - key: DATABASE_URL
-        sync: false          # هيتسأل عليها وقت النشر
+        sync: false            # هيتسأل عليها وقت النشر
       - key: NODE_VERSION
-        value: "22.12.0"
+        value: "22.12.0"       # نفس النسخة اللي في engines: Node 22.x
