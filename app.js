@@ -50,7 +50,7 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DB_PATH = process.env.DB_PATH || path.join(DATA_DIR, 'myrouter.db');
 const BYTES_PER_GB = 1024 ** 3;
 const MAX_BODY = 64 * 1024;
-const VERSION = '1.4.2';
+const VERSION = '1.5.0';
 
 // معلومات آخر نسخة من التطبيق (بتتظبط من متغيرات البيئة على الاستضافة)
 const APP_VERSION_CODE = Number(process.env.APP_VERSION_CODE || 0);
@@ -292,10 +292,26 @@ function describeDbError(err) {
  * 4 محاولات سريعة، وبعدها بيفضل يحاول كل 30 ثانية والسيرفر شغال
  * (عشان Neon بيصحى من النوم، وأول محاولة بتفشل).
  */
+/** أعمدة بيانات الروم اللي المستخدم بيختارها بنفسه (باسورد الروم). */
+async function ensureRoomCredentialColumns(db) {
+  if (!db) return;
+  for (const sql of [
+    'ALTER TABLE rooms ADD COLUMN pass_hash TEXT',
+    'ALTER TABLE rooms ADD COLUMN pass_salt TEXT'
+  ]) {
+    try {
+      await db.run(sql, []);
+    } catch (err) {
+      // العمود موجود بالفعل
+    }
+  }
+}
+
 async function initStoreWithRetry() {
   for (let attempt = 1; attempt <= 4; attempt++) {
     try {
       store = await openStore();
+      await ensureRoomCredentialColumns(store);
       dbError = null;
       console.log('[myrouter] OK db ready: ' + store.kind + ' (' + store.target + ')');
       return;
@@ -394,6 +410,7 @@ async function serializeRoom(room) {
   return {
     code: room.code,
     name: room.name,
+    hasPassword: !!room.pass_hash,
     owner: owner ? owner.username : null,
     createdAt: Number(room.created_at),
     members: rows.map((r) => publicMember(r, room.owner_id))
@@ -603,9 +620,18 @@ route('GET', '/api/v1/me', async (ctx) => {
 route('POST', '/api/v1/rooms', async (ctx) => {
   const auth = await authFrom(ctx.req);
   const body = await readJson(ctx.req);
-  const name = requireString(body.name, 'name', 1, 40);
+  const name = requireString(body.name, 'name', 3, 40);
   const quotaGb = requireNumber(body.quotaGb ?? 20, 'quotaGb', 1, 10000);
   const device = typeof body.device === 'string' ? body.device.slice(0, 60) : '';
+  const password = typeof body.password === 'string' ? body.password.trim() : '';
+
+  if (password && (password.length < 4 || password.length > 64)) {
+    throw new ApiError(400, 'invalid_password', 'باسورد الروم لازم يكون 4 حروف على الأقل');
+  }
+  const taken = await store.get('SELECT code FROM rooms WHERE lower(name) = lower(?)', [name]);
+  if (taken) {
+    throw new ApiError(409, 'room_name_taken', 'الاسم ده مستخدم قبل كده — اختار اسم تاني');
+  }
 
   let code = newRoomCode();
   let guard = 0;
@@ -614,9 +640,11 @@ route('POST', '/api/v1/rooms', async (ctx) => {
     guard++;
   }
 
+  const salt = password ? newSalt() : null;
+  const hash = password ? hashPassword(password, salt) : null;
   await store.run(
-    'INSERT INTO rooms (code, name, owner_id, created_at) VALUES (?, ?, ?, ?)',
-    [code, name, auth.accountId, now()]
+    'INSERT INTO rooms (code, name, owner_id, created_at, pass_hash, pass_salt) VALUES (?, ?, ?, ?, ?, ?)',
+    [code, name, auth.accountId, now(), hash, salt]
   );
   await store.run('DELETE FROM members WHERE account_id = ?', [auth.accountId]);
   await store.run(
@@ -630,12 +658,27 @@ route('POST', '/api/v1/rooms', async (ctx) => {
 route('POST', '/api/v1/rooms/join', async (ctx) => {
   const auth = await authFrom(ctx.req);
   const body = await readJson(ctx.req);
-  const code = requireString(body.code, 'code', 4, 12).toUpperCase();
   const device = typeof body.device === 'string' ? body.device.slice(0, 60) : '';
   const quotaGb = requireNumber(body.quotaGb ?? 20, 'quotaGb', 1, 10000);
 
-  const room = await roomByCode(code);
-  if (!room) throw new ApiError(404, 'room_not_found', 'مفيش روم بالكود ده');
+  let room = null;
+  if (typeof body.name === 'string' && body.name.trim()) {
+    // الطريقة الجديدة: اسم الروم + الباسورد اللي المتحكم اختارهم
+    const roomName = requireString(body.name, 'name', 3, 40);
+    const password = typeof body.password === 'string' ? body.password : '';
+    room = await store.get('SELECT * FROM rooms WHERE lower(name) = lower(?)', [roomName]);
+    if (!room) throw new ApiError(404, 'room_not_found', 'مفيش روم بالاسم ده');
+    if (room.pass_hash) {
+      if (!password || hashPassword(password, room.pass_salt) !== room.pass_hash) {
+        throw new ApiError(401, 'wrong_room_password', 'باسورد الروم غلط');
+      }
+    }
+  } else {
+    // توافق مع النسخ القديمة اللي بتدخل بالكود
+    const code = requireString(body.code, 'code', 4, 12).toUpperCase();
+    room = await roomByCode(code);
+    if (!room) throw new ApiError(404, 'room_not_found', 'مفيش روم بالكود ده');
+  }
 
   const existing = await store.get(
     'SELECT id FROM members WHERE room_code = ? AND account_id = ?',
@@ -705,6 +748,40 @@ route('PATCH', '/api/v1/rooms/members/:username', async (ctx) => {
 
   await store.run('UPDATE members SET quota_bytes = ? WHERE id = ?', [gbToBytes(quotaGb), target.id]);
   return serializeRoom(room);
+});
+
+route('POST', '/api/v1/rooms/credentials', async (ctx) => {
+  const auth = await authFrom(ctx.req);
+  const body = await readJson(ctx.req);
+  const room = await roomOfAccount(auth.accountId);
+  if (!room) throw new ApiError(404, 'no_room', 'انت مش في روم');
+  if (Number(room.owner_id) !== Number(auth.accountId)) {
+    throw new ApiError(403, 'not_owner', 'تغيير بيانات الروم للمتحكم بس');
+  }
+
+  if (typeof body.name === 'string' && body.name.trim()) {
+    const name = requireString(body.name, 'name', 3, 40);
+    const taken = await store.get(
+      'SELECT code FROM rooms WHERE lower(name) = lower(?) AND code <> ?',
+      [name, room.code]
+    );
+    if (taken) throw new ApiError(409, 'room_name_taken', 'الاسم ده مستخدم قبل كده — اختار اسم تاني');
+    await store.run('UPDATE rooms SET name = ? WHERE code = ?', [name, room.code]);
+  }
+
+  if (typeof body.password === 'string' && body.password.trim()) {
+    const password = body.password.trim();
+    if (password.length < 4 || password.length > 64) {
+      throw new ApiError(400, 'invalid_password', 'باسورد الروم لازم يكون 4 حروف على الأقل');
+    }
+    const salt = newSalt();
+    await store.run(
+      'UPDATE rooms SET pass_hash = ?, pass_salt = ? WHERE code = ?',
+      [hashPassword(password, salt), salt, room.code]
+    );
+  }
+
+  return serializeRoom(await roomByCode(room.code));
 });
 
 route('POST', '/api/v1/rooms/reset', async (ctx) => {
