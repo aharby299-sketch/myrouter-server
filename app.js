@@ -49,12 +49,16 @@ const DATABASE_URL = readDatabaseUrl();
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DB_PATH = process.env.DB_PATH || path.join(DATA_DIR, 'myrouter.db');
 const BYTES_PER_GB = 1024 ** 3;
+/** ملفات التحديث: latest.json + آخر APK، بيتحطوا في مجلد public جوه الريبو. */
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const LATEST_JSON = path.join(PUBLIC_DIR, 'latest.json');
+const DEFAULT_APK_NAME = 'MyRouter-latest.apk';
 /** كود الدخول السريع (QR) صالح دقيقتين وبستخدم مرة واحدة. */
 const INVITE_TTL_MS = 2 * 60 * 1000;
 /** مهلة التراجع عن حذف الروم. */
 const DELETE_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_BODY = 64 * 1024;
-const VERSION = '1.6.0';
+const VERSION = '1.7.0';
 
 // معلومات آخر نسخة من التطبيق (بتتظبط من متغيرات البيئة على الاستضافة)
 const APP_VERSION_CODE = Number(process.env.APP_VERSION_CODE || 0);
@@ -565,12 +569,110 @@ function send(res, status, payload) {
   res.end(body);
 }
 
+/**
+ * مجلدات ملفات التحديث: public/ الأول، وبعده جذر الريبو —
+ * عشان الرفع من صفحة جيتهاب على الموبايل بينزل الملفات في الجذر من غير فولدرات.
+ */
+function uploadDirs() {
+  return [PUBLIC_DIR, __dirname];
+}
+
+/** آخر نسخة من التطبيق: latest.json من public/ أو من الجذر (وبيتقرا من جديد لو اتغير). */
+let latestCache = { key: '', mtime: 0, data: null };
+function readLatestFile() {
+  for (const dir of uploadDirs()) {
+    const file = path.join(dir, 'latest.json');
+    try {
+      const stat = fs.statSync(file);
+      const key = file + ':' + stat.mtimeMs;
+      if (latestCache.data && latestCache.key === key) return latestCache.data;
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+      latestCache = { key, mtime: stat.mtimeMs, data: raw, file };
+      return raw;
+    } catch (err) {
+      // مش موجود هنا — بنجرب المكان التاني
+    }
+  }
+  return null;
+}
+
+/**
+ * مسار ملف الـ APK اللي بيتنزّل.
+ * 1) الاسم اللي في latest.json لو الملف موجود.
+ * 2) وإلا أي ملف .apk في مجلد public (الأحدث) — عشان ما تحتاجش تغيّر اسم الملف.
+ */
+function latestApkPath() {
+  const file = readLatestFile();
+  const named = (file && typeof file.apk === 'string' && file.apk) || '';
+  const dirs = uploadDirs();
+  if (named) {
+    for (const dir of dirs) {
+      const candidate = path.join(dir, path.basename(named));
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  // أحدث ملف .apk في public/ أو في جذر الريبو
+  let best = null;
+  let bestTime = -1;
+  for (const dir of dirs) {
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (!name.toLowerCase().endsWith('.apk')) continue;
+        const full = path.join(dir, name);
+        const stat = fs.statSync(full);
+        if (stat.isFile() && stat.mtimeMs > bestTime) {
+          best = full;
+          bestTime = stat.mtimeMs;
+        }
+      }
+    } catch (err) {
+      // المجلد مش موجود
+    }
+  }
+  return best || path.join(PUBLIC_DIR, DEFAULT_APK_NAME);
+}
+
+/** العنوان العام للسيرفر زي ما الطلب وصله (Render بيبعت x-forwarded-*). */
+function publicBase(req) {
+  const proto = (req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
+  const host = (req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  if (!host) return '';
+  return proto + '://' + host;
+}
+
+/** بيبعت ملف الـ APK نفسه. HEAD بيرجّع نفس الهيدرز من غير الملف. */
+async function serveApk(ctx, headOnly) {
+  const apkPath = latestApkPath();
+  if (!fs.existsSync(apkPath)) {
+    throw new ApiError(404, 'apk_missing', 'ملف التطبيق لسه ما اترفعش على السيرفر');
+  }
+  const stat = fs.statSync(apkPath);
+  ctx.res.writeHead(200, {
+    'content-type': 'application/vnd.android.package-archive',
+    'content-length': stat.size,
+    'content-disposition': 'attachment; filename="' + DEFAULT_APK_NAME + '"',
+    'access-control-allow-origin': '*',
+    'cache-control': 'no-cache'
+  });
+  if (headOnly) {
+    ctx.res.end();
+    return { raw: true };
+  }
+  await new Promise((resolve, reject) => {
+    const stream = fs.createReadStream(apkPath);
+    stream.on('error', reject);
+    stream.on('end', resolve);
+    stream.pipe(ctx.res);
+  });
+  return { raw: true };
+}
+
 // ---------------------------------------------------------------- routes
 
 const routes = [];
 
 /** مسارات شغالة حتى لو قاعدة البيانات لسه مش جاهزة. */
-const PUBLIC_WITHOUT_DB = new Set(['/', '/api/v1/status', '/api/v1/app/latest']);
+const PUBLIC_WITHOUT_DB = new Set(['/', '/api/v1/status', '/api/v1/app/latest', '/download/latest.apk']);
 
 function route(method, pattern, handler) {
   routes.push({ method, parts: pattern.split('/').filter(Boolean), handler });
@@ -625,13 +727,38 @@ route('GET', '/api/v1/status', async () => {
 });
 
 // آخر نسخة من التطبيق — التطبيق بيسأل عليه ويقارن برقم البناء بتاعه
-route('GET', '/api/v1/app/latest', async () => ({
-  versionCode: APP_VERSION_CODE,
-  versionName: APP_VERSION_NAME || null,
-  apkUrl: APK_URL || null,
-  note: APP_NOTE || null,
-  serverVersion: VERSION
-}));
+/**
+ * معلومات آخر نسخة. المصدر: public/latest.json المرفوع مع الريبو،
+ * ومتغيرات البيئة APP_VERSION_CODE / APP_VERSION_NAME / APK_URL / APP_NOTE بتغلب عليه لو متظبطة.
+ * لينك التحميل بيتحسب من الطلب نفسه، وبيتبعت بس لو ملف الـ APK موجود فعلًا
+ * (عشان البوابة ما تقفلش حد على لينك مش شغال).
+ */
+route('GET', '/api/v1/app/latest', async (ctx) => {
+  const file = readLatestFile();
+  const versionCode = Number(
+    process.env.APP_VERSION_CODE || (file && file.versionCode) || APP_VERSION_CODE || 0
+  );
+  const versionName = String(
+    process.env.APP_VERSION_NAME || (file && file.versionName) || APP_VERSION_NAME || ''
+  ).trim();
+  const note = String(process.env.APP_NOTE || (file && file.note) || APP_NOTE || '').trim();
+  const apkPath = latestApkPath();
+  const apkExists = fs.existsSync(apkPath);
+  const base = publicBase(ctx.req);
+  const apkUrl = (process.env.APK_URL || (apkExists && base ? base + '/download/latest.apk' : '')).trim();
+  return {
+    versionCode,
+    versionName: versionName || null,
+    apkUrl: apkUrl || null,
+    note: note || null,
+    apkSize: apkExists ? fs.statSync(apkPath).size : null,
+    source: file ? path.relative(__dirname, latestCache.file || LATEST_JSON) : 'env/default',
+    serverVersion: VERSION
+  };
+});
+
+route('GET', '/download/latest.apk', async (ctx) => serveApk(ctx, false));
+route('HEAD', '/download/latest.apk', async (ctx) => serveApk(ctx, true));
 
 route('POST', '/api/v1/accounts', async (ctx) => {
   const body = await readJson(ctx.req);
@@ -1005,7 +1132,8 @@ const server = http.createServer(async (req, res) => {
       throw new ApiError(503, 'db_unavailable',
         dbError ? dbError.message : 'قاعدة البيانات لسه بتتظبط، جرّب بعد شوية');
     }
-    const result = await found.handler({ req, params: found.params, url });
+    const result = await found.handler({ req, res, params: found.params, url });
+    if (result && result.raw) return; // المعالج كتب الرد بنفسه (تنزيل ملف)
     if (result && typeof result === 'object' && 'status' in result && 'body' in result) {
       send(res, result.status, result.body);
     } else {
