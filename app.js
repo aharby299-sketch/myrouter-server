@@ -63,7 +63,7 @@ const ADMIN_KEY = (process.env.ADMIN_KEY || '').trim();
 const TRIAL_CODE = (process.env.TRIAL_CODE || '').trim();
 /** أقصى حجم APK مسموح يترفع. */
 const MAX_APK = 80 * 1024 * 1024;
-const VERSION = '1.8.2';
+const VERSION = '1.8.3';
 
 // معلومات آخر نسخة من التطبيق (بتتظبط من متغيرات البيئة على الاستضافة)
 const APP_VERSION_CODE = Number(process.env.APP_VERSION_CODE || 0);
@@ -1120,6 +1120,21 @@ route('GET', '/api/v1/app/channels', async (ctx) => {
 route('GET', '/download/latest.apk', async (ctx) => serveApk(ctx, false));
 route('HEAD', '/download/latest.apk', async (ctx) => serveApk(ctx, true));
 
+// ترحيل بسيط: عمود وقت آخر تصفير للروم (best effort — لو موجود بالفعل بنتجاهل الخطأ)
+async function ensureResetColumn() {
+  for (const sql of [
+    'ALTER TABLE rooms ADD COLUMN reset_at BIGINT',
+    'ALTER TABLE rooms ADD COLUMN reset_at INTEGER'
+  ]) {
+    try {
+      await store.run(sql);
+      return;
+    } catch (e) {
+      // العمود موجود أو المحرك مش بيدعم الصيغة — بنكمل
+    }
+  }
+}
+
 route('POST', '/api/v1/accounts', async (ctx) => {
   const body = await readJson(ctx.req);
   const username = requireString(body.username, 'username', 3, 20);
@@ -1289,7 +1304,11 @@ route('GET', '/api/v1/rooms/current', async (ctx) => {
 route('POST', '/api/v1/usage', async (ctx) => {
   const auth = await authFrom(ctx.req);
   const body = await readJson(ctx.req);
-  const bytes = Math.round(requireNumber(body.bytes, 'bytes', 0, 1e15));
+  // سقف أمان: أي رفعة واحدة أقصاها 200 ميجا. الرقم الأكبر من كده مش استهلاك
+  // حقيقي في رفعة واحدة — غالبًا فرق قديم اتحسب غلط (حصل فعلًا: 3.2 جيجا بعد تصفير).
+  const MAX_DELTA = 200 * 1024 * 1024;
+  const requested = Math.round(requireNumber(body.bytes, 'bytes', 0, 1e15));
+  const bytes = Math.min(requested, MAX_DELTA);
   const room = await roomOfAccount(auth.accountId);
   if (!room) throw new ApiError(404, 'no_room', 'انت مش في روم');
 
@@ -1374,7 +1393,13 @@ route('POST', '/api/v1/rooms/reset', async (ctx) => {
     throw new ApiError(403, 'not_owner', 'التصفير للمتحكم بس');
   }
   await store.run('UPDATE members SET used_bytes = 0, last_report_at = NULL WHERE room_code = ?', [room.code]);
-  return serializeRoom(room);
+  await ensureResetColumn();
+  try {
+    await store.run('UPDATE rooms SET reset_at = ? WHERE code = ?', [now(), room.code]);
+  } catch (e) {
+    // لو الترحيل مش مدعوم، التصفير نفسه لسه شغال
+  }
+  return serializeRoom(room, auth.accountId);
 });
 
 route('POST', '/api/v1/rooms/leave', async (ctx) => {
