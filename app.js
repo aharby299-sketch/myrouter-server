@@ -922,6 +922,55 @@ route('GET', '/api/v1/app/latest', async (ctx) => {
   };
 });
 
+/**
+ * إعادة تعيين باسورد حساب (بمفتاح الأدمن) — للحالة اللي المستخدم نسي باسورده.
+ * بياخد { username, password }، بيحدّث الهاش، وبيلغي كل جلسات الحساب القديمة.
+ * الباسورد مش بيتسجل في أي لوج.
+ */
+route('POST', '/api/v1/admin/reset-password', async (ctx) => {
+  if (!ADMIN_KEY) {
+    throw new ApiError(503, 'admin_off', 'إعادة التعيين مش متظبطة على السيرفر (ADMIN_KEY)');
+  }
+  if (!sameSecret(ctx.req.headers['x-admin-key'], ADMIN_KEY)) {
+    throw new ApiError(401, 'bad_key', 'مفتاح الأدمن غلط');
+  }
+  const body = await readJson(ctx.req);
+  const username = requireString(body.username, 'username', 1, 40).trim();
+  const password = requireString(body.password, 'password', 6, 128);
+  const account = await store.get('SELECT id FROM accounts WHERE lower(username) = lower(?)', [username]);
+  if (!account) throw new ApiError(404, 'no_account', 'مفيش حساب بالاسم ده');
+  const salt = newSalt();
+  const hash = hashPassword(password, salt);
+  await store.run('UPDATE accounts SET pass_hash = ?, salt = ? WHERE id = ?', [hash, salt, account.id]);
+  await store.run('UPDATE tokens SET revoked = 1 WHERE account_id = ?', [account.id]);
+  return { ok: true, username: username, revokedTokens: true };
+});
+
+/**
+ * قايمة أسماء الحسابات (بمفتاح الأدمن) — أسماء بس، من غير أي هاش أو بيانات.
+ * بتستخدمها أداة الدعم عشان تعرف حساب مين محتاج إعادة تعيين.
+ */
+route('GET', '/api/v1/admin/accounts', async (ctx) => {
+  if (!ADMIN_KEY) {
+    throw new ApiError(503, 'admin_off', 'القايمة مش متظبطة على السيرفر (ADMIN_KEY)');
+  }
+  if (!sameSecret(ctx.req.headers['x-admin-key'], ADMIN_KEY)) {
+    throw new ApiError(401, 'bad_key', 'مفتاح الأدمن غلط');
+  }
+  const rows = await store.all(
+    `SELECT a.username,
+            (SELECT COUNT(*) FROM rooms r WHERE r.owner_id = a.id) AS rooms,
+            (SELECT COUNT(*) FROM tokens t WHERE t.account_id = a.id AND t.revoked = 0) AS sessions
+       FROM accounts a ORDER BY a.id`
+  ).catch(() => null);
+  const list = (rows || []).map((row) => ({
+    username: row.username,
+    rooms: Number(row.rooms || 0),
+    sessions: Number(row.sessions || 0)
+  }));
+  return { count: list.length, accounts: list };
+});
+
 /** رفع نسخة جديدة على قناة (بمفتاح سري) — بيحل مكان اللي قبلها في نفس القناة. */
 route('POST', '/api/v1/admin/release', async (ctx) => {
   if (!ADMIN_KEY) {
