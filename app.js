@@ -63,7 +63,7 @@ const ADMIN_KEY = (process.env.ADMIN_KEY || '').trim();
 const TRIAL_CODE = (process.env.TRIAL_CODE || '').trim();
 /** أقصى حجم APK مسموح يترفع. */
 const MAX_APK = 80 * 1024 * 1024;
-const VERSION = '1.8.0';
+const VERSION = '1.8.1';
 
 // معلومات آخر نسخة من التطبيق (بتتظبط من متغيرات البيئة على الاستضافة)
 const APP_VERSION_CODE = Number(process.env.APP_VERSION_CODE || 0);
@@ -471,11 +471,20 @@ const memberRows = (code) =>
     [code]
   );
 
-async function serializeRoom(room) {
+/**
+ * بيرجّع الروم بشكل اللي طالبها شايفه.
+ * خصوصية: العضو العادي بيشوف جهازه هو بس (استهلاكه وحدّه)، والمتحكم (owner) بيشوف الكل.
+ * التصفية هنا في السيرفر — مش في العميل — عشان محدش يقدر يشوف بيانات غيره من الـAPI.
+ */
+async function serializeRoom(room, viewerAccountId) {
   if (!room) return null;
   const rows = await memberRows(room.code);
   const owner = await store.get('SELECT username FROM accounts WHERE id = ?', [room.owner_id]);
   const deletedAt = room.deleted_at ? Number(room.deleted_at) : null;
+  const isOwner = viewerAccountId == null || Number(viewerAccountId) === Number(room.owner_id);
+  const visible = isOwner
+    ? rows
+    : rows.filter((r) => Number(r.account_id) === Number(viewerAccountId));
   return {
     code: room.code,
     name: room.name,
@@ -484,7 +493,9 @@ async function serializeRoom(room) {
     createdAt: Number(room.created_at),
     deletedAt,
     purgeAfter: deletedAt ? deletedAt + DELETE_GRACE_MS : null,
-    members: rows.map((r) => publicMember(r, room.owner_id))
+    members: visible.map((r) => publicMember(r, room.owner_id)),
+    // عدد الأجهزة في الروم للمتحكم بس — العضو العادي ميشوفش غير نفسه
+    memberCount: isOwner ? rows.length : 1
   };
 }
 
@@ -950,6 +961,78 @@ route('POST', '/api/v1/admin/reset-password', async (ctx) => {
  * قايمة أسماء الحسابات (بمفتاح الأدمن) — أسماء بس، من غير أي هاش أو بيانات.
  * بتستخدمها أداة الدعم عشان تعرف حساب مين محتاج إعادة تعيين.
  */
+/**
+ * قايمة رومات حساب (للإدارة) — أسماء + أكواد + أعضاء + استهلاك.
+ * محتاجة x-admin-key.
+ */
+route('GET', '/api/v1/admin/rooms', async (ctx) => {
+  if (!ADMIN_KEY) {
+    throw new ApiError(503, 'admin_off', 'قايمة الرومات مش متظبطة على السيرفر (ADMIN_KEY)');
+  }
+  if (!sameSecret(ctx.req.headers['x-admin-key'], ADMIN_KEY)) {
+    throw new ApiError(401, 'bad_admin_key', 'مفتاح الإدارة غلط');
+  }
+  const username = String(ctx.url.searchParams.get('username') || '').trim();
+  const account = username
+    ? await store.get('SELECT id, username FROM accounts WHERE lower(username) = lower(?)', [username])
+    : null;
+  if (username && !account) throw new ApiError(404, 'no_account', 'مفيش حساب بالاسم ده');
+
+  const rows = account
+    ? await store.all(
+        `SELECT r.* FROM rooms r JOIN members m ON m.room_code = r.code
+          WHERE m.account_id = ? ORDER BY m.joined_at DESC`,
+        [account.id]
+      )
+    : await store.all('SELECT * FROM rooms ORDER BY created_at DESC');
+
+  const out = [];
+  for (const room of rows) {
+    const members = await memberRows(room.code);
+    const owner = await store.get('SELECT username FROM accounts WHERE id = ?', [room.owner_id]);
+    out.push({
+      code: room.code,
+      name: room.name,
+      owner: owner ? owner.username : null,
+      deletedAt: room.deleted_at ? Number(room.deleted_at) : null,
+      createdAt: Number(room.created_at),
+      members: members.map((m) => ({
+        username: m.username,
+        device: m.device,
+        usedBytes: Number(m.used_bytes || 0),
+        quotaBytes: m.quota_bytes == null ? null : Number(m.quota_bytes)
+      }))
+    });
+  }
+  return { count: out.length, rooms: out };
+});
+
+/**
+ * حذف روم نهائي (مش مهلة 7 أيام) — للإدارة بس.
+ * body: { code, confirm: true }
+ */
+route('POST', '/api/v1/admin/rooms/delete', async (ctx) => {
+  if (!ADMIN_KEY) {
+    throw new ApiError(503, 'admin_off', 'الحذف مش متظبط على السيرفر (ADMIN_KEY)');
+  }
+  if (!sameSecret(ctx.req.headers['x-admin-key'], ADMIN_KEY)) {
+    throw new ApiError(401, 'bad_admin_key', 'مفتاح الإدارة غلط');
+  }
+  const body = await readJson(ctx.req);
+  const code = String(body.code || '').trim().toUpperCase();
+  if (!code) throw new ApiError(400, 'invalid_field', 'الحقل code مطلوب');
+  if (body.confirm !== true) {
+    throw new ApiError(400, 'need_confirm', 'لازم confirm: true عشان الحذف نهائي');
+  }
+  const room = await store.get('SELECT * FROM rooms WHERE upper(code) = ?', [code]);
+  if (!room) throw new ApiError(404, 'no_room', 'مفيش روم بالكود ده');
+  await store.run('DELETE FROM usage_events WHERE room_code = ?', [code]);
+  await store.run('DELETE FROM room_invites WHERE room_code = ?', [code]);
+  await store.run('DELETE FROM members WHERE room_code = ?', [code]);
+  await store.run('DELETE FROM rooms WHERE upper(code) = ?', [code]);
+  return { ok: true, deleted: code, name: room.name };
+});
+
 route('GET', '/api/v1/admin/accounts', async (ctx) => {
   if (!ADMIN_KEY) {
     throw new ApiError(503, 'admin_off', 'القايمة مش متظبطة على السيرفر (ADMIN_KEY)');
@@ -1076,7 +1159,7 @@ route('POST', '/api/v1/logout', async (ctx) => {
 
 route('GET', '/api/v1/me', async (ctx) => {
   const auth = await authFrom(ctx.req);
-  const room = await serializeRoom(await roomOfAccount(auth.accountId));
+  const room = await serializeRoom(await roomOfAccount(auth.accountId), auth.accountId);
   return { username: auth.username, room };
 });
 
@@ -1116,7 +1199,7 @@ route('POST', '/api/v1/rooms', async (ctx) => {
      VALUES (?, ?, ?, ?, 0, ?)`,
     [code, auth.accountId, device, gbToBytes(quotaGb), now()]
   );
-  return { status: 201, body: await serializeRoom(await roomByCode(code)) };
+  return { status: 201, body: await serializeRoom(await roomByCode(code), auth.accountId) };
 });
 
 route('POST', '/api/v1/rooms/join', async (ctx) => {
@@ -1181,7 +1264,7 @@ route('POST', '/api/v1/rooms/join', async (ctx) => {
   if (invite) {
     await store.run('UPDATE room_invites SET used_at = ? WHERE code = ?', [now(), invite.code]);
   }
-  return serializeRoom(await roomByCode(room.code));
+  return serializeRoom(await roomByCode(room.code), auth.accountId);
 });
 
 route('GET', '/api/v1/rooms/current', async (ctx) => {
@@ -1189,7 +1272,7 @@ route('GET', '/api/v1/rooms/current', async (ctx) => {
   await purgeExpiredRooms();
   const room = await roomOfAccount(auth.accountId);
   if (!room) throw new ApiError(404, 'no_room', 'انت مش في روم');
-  return serializeRoom(room);
+  return serializeRoom(room, auth.accountId);
 });
 
 route('POST', '/api/v1/usage', async (ctx) => {
@@ -1213,7 +1296,7 @@ route('POST', '/api/v1/usage', async (ctx) => {
   return {
     addedBytes: bytes,
     member: publicMember(member, room.owner_id),
-    room: await serializeRoom(room)
+    room: await serializeRoom(room, auth.accountId)
   };
 });
 
@@ -1269,7 +1352,7 @@ route('POST', '/api/v1/rooms/credentials', async (ctx) => {
     );
   }
 
-  return serializeRoom(await roomByCode(room.code));
+  return serializeRoom(await roomByCode(room.code), auth.accountId);
 });
 
 route('POST', '/api/v1/rooms/reset', async (ctx) => {
@@ -1355,7 +1438,7 @@ route('POST', '/api/v1/rooms/restore', async (ctx) => {
     throw new ApiError(404, 'nothing_to_restore', 'مفيش روم في مهلة الحذف — المهلة 7 أيام وخلصت');
   }
   await store.run('UPDATE rooms SET deleted_at = NULL WHERE code = ?', [room.code]);
-  return serializeRoom(await roomByCode(room.code));
+  return serializeRoom(await roomByCode(room.code), auth.accountId);
 });
 
 /** حالة الحذف: هل في روم لصاحبها في مهلة التراجع، وفاضل كام يوم. */
