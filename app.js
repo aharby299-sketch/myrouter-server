@@ -63,7 +63,7 @@ const ADMIN_KEY = (process.env.ADMIN_KEY || '').trim();
 const TRIAL_CODE = (process.env.TRIAL_CODE || '').trim();
 /** أقصى حجم APK مسموح يترفع. */
 const MAX_APK = 80 * 1024 * 1024;
-const VERSION = '1.8.1';
+const VERSION = '1.8.2';
 
 // معلومات آخر نسخة من التطبيق (بتتظبط من متغيرات البيئة على الاستضافة)
 const APP_VERSION_CODE = Number(process.env.APP_VERSION_CODE || 0);
@@ -494,6 +494,11 @@ async function serializeRoom(room, viewerAccountId) {
     deletedAt,
     purgeAfter: deletedAt ? deletedAt + DELETE_GRACE_MS : null,
     members: visible.map((r) => publicMember(r, room.owner_id)),
+    viewer: viewerAccountId == null ? null : {
+      accountId: Number(viewerAccountId),
+      isOwner,
+      username: (rows.find((r) => Number(r.account_id) === Number(viewerAccountId)) || {}).username || null
+    },
     // عدد الأجهزة في الروم للمتحكم بس — العضو العادي ميشوفش غير نفسه
     memberCount: isOwner ? rows.length : 1
   };
@@ -1247,6 +1252,13 @@ route('POST', '/api/v1/rooms/join', async (ctx) => {
     if (!room) throw new ApiError(404, 'room_not_found', 'مفيش روم بالكود ده');
   }
 
+  // باج 1.8.1: كان بيمسح عضوية الحساب من كل الرومات (بما فيها الروم دي) وبعدين يدخلها
+  // من غير transaction — فلو طلبين انضمام وصلوا مع بعض، العضوية كانت بتضيع خالص.
+  // دلوقتي بنمسح العضويات التانية بس، وبنستخدم upsert للروم دي.
+  await store.run('DELETE FROM members WHERE account_id = ? AND room_code <> ?', [
+    auth.accountId,
+    room.code
+  ]);
   const existing = await store.get(
     'SELECT id FROM members WHERE room_code = ? AND account_id = ?',
     [room.code, auth.accountId]
@@ -1254,7 +1266,6 @@ route('POST', '/api/v1/rooms/join', async (ctx) => {
   if (existing) {
     await store.run('UPDATE members SET device = ? WHERE id = ?', [device, existing.id]);
   } else {
-    await store.run('DELETE FROM members WHERE account_id = ?', [auth.accountId]);
     await store.run(
       `INSERT INTO members (room_code, account_id, device, quota_bytes, used_bytes, joined_at)
        VALUES (?, ?, ?, ?, 0, ?)`,
